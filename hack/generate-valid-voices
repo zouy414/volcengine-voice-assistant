@@ -1,4 +1,5 @@
 #!/bin/bash
+# shellcheck disable=SC2155
 
 set -e
 
@@ -7,24 +8,47 @@ set -e
 declare -A valid_languages
 declare -A valid_voices
 
+log_debug() {
+    echo -e "$(date -u -I=seconds) \033[34m[DEBUG]\033[0m $*" >&2
+}
+
+log_info() {
+    echo -e "$(date -u -I=seconds) \033[36m[INFO]\033[0m $*" >&2
+}
+
+log_warning() {
+    echo -e "$(date -u -I=seconds) \033[33m[WARNING]\033[0m $*" >&2
+}
+
+log_error() {
+    echo -e "$(date -u -I=seconds) \033[31m[ERROR]\033[0m $*" >&2
+}
+
+log_fatal() {
+    echo -e "$(date -u -I=seconds) \033[31m[FATAL]\033[0m $*" >&2
+    exit 1
+}
+
 infer_language() {
     local voice_id="$1"
+
+    # Remove the prefixes from the voice ID to standardize it.
     voice_id="$(echo -n "$voice_id" | sed -E 's/(ICL_uranus_|multi_)//g')"
 
     # Skip voice IDs that do not match the expected format of two letters followed by an underscore.
     echo "$voice_id" | grep -E -q "^[a-zA-Z]{2}_" || {
+        log_warning "can not infer language for $voice_id"
         return 1
     }
 
     # Parse the language from the voice ID
     local language="${voice_id%%_*}"
-
     [[ "${language,,}" == "mx" ]] && {
-        echo "es-MX"
-        return 0
+        language="es-MX"
     }
 
-    echo "${voice_id%%_*}"
+    log_info "infer language for $voice_id: $language"
+    echo "$language"
 }
 
 append_voice() {
@@ -38,62 +62,78 @@ append_voice() {
     valid_voices["$resource_ids:${language}"]+="            Voice(voice_id=\"$voice_id\", name=\"$voice_name\"),\n"
 }
 
-resource_ids=""
-is_supported_section="false"
-while IFS= read -r line; do
-    # Recognize the section of the document that lists the supported voices for the TTS models.
-    case "$line" in
-        *"豆包语音合成模型2.0"*"音色列表"*)
-            resource_ids="seed-tts-2.0"
-            is_supported_section="true"
+parse_voice_list() {
+    local doc_uri="$1"
+
+    local resource_ids=""
+    local is_supported_section="false"
+    while IFS= read -r line; do
+        # Recognize the section of the document that lists the supported voices for the TTS models.
+        case "$line" in
+            *"豆包语音合成模型2.0"*"音色列表"*)
+                log_debug "seed-tts-2.0 voice list section: $line"
+                resource_ids="seed-tts-2.0"
+                is_supported_section="true"
+                continue
+                ;;
+            *"豆包语音合成模型1.0"*"音色列表"*)
+                log_debug "seed-tts-1.0 voice list section: $line"
+                resource_ids="seed-tts-1.0 seed-tts-1.0-concurr"
+                is_supported_section="true"
+                continue
+                ;;
+            *"音色列表"*)
+                log_error "unsupported voice list section: $line"
+                is_supported_section="false"
+                continue
+                ;;
+        esac
+
+        # Skip secitions that do not list the supported voices for the TTS models.
+        if [[ "$is_supported_section" == "false" ]]; then
             continue
-            ;;
-        *"豆包语音合成模型1.0"*"音色列表"*)
-            resource_ids="seed-tts-1.0 seed-tts-1.0-concurr"
-            is_supported_section="true"
+        fi
+
+        # Skip lines that do not match the expected format of the voice information.
+        echo "$line" | grep -E -q '^| *|.+|.+|.+|' || continue
+
+        # Skip lines that do not contain the voice information in the expected format.
+        local voice_id=$(echo "$line" | awk -F '|' '{print $4}' | xargs)
+        local voice_name=$(echo "$line" | awk -F '|' '{print $3}' | xargs)
+        [[ -z "$voice_id" || -z "$voice_name" ]] && {
+            log_warning "invalid voice info: $line"
             continue
-            ;;
-        *"音色列表"*)
-            is_supported_section="false"
-            continue
-            ;;
-    esac
+        }
 
-    # Skip secitions that do not list the supported voices for the TTS models.
-    if [[ "$is_supported_section" == "false" ]]; then
-        continue
-    fi
+        # Infer the language from the voice ID and skip if it cannot be inferred.
+        local language=$(infer_language "$voice_id") || continue
 
-    # Skip lines that do not contain the voice information in the expected format.
-    echo "$line" | grep -E -q '^| *|.+|.+|.+|' || continue
-    voice_id=$(echo "$line" | awk -F '|' '{print $4}' | xargs)
-    voice_name=$(echo "$line" | awk -F '|' '{print $3}' | xargs)
-    [[ -z "$voice_id" || -z "$voice_name" ]] && continue
+        append_voice "$resource_ids" "$language" "$voice_id" "$voice_name"
+    done <<< "$(curl "$doc_uri")"
+}
 
-    # Infer the language from the voice ID and skip if it cannot be inferred.
-    language=$(infer_language "$voice_id") || {
-        echo "Warning: can not infer language for $voice_id" >&2
-        continue
-    }
+print_voices_config() {
+    echo 'VALID_VOICES: Mapping[str, Mapping[str, list[Voice]]] = {'
+    for key in "${!valid_languages[@]}"; do
+        for resource in $key; do
+            # Print the valid voices for each TTS model in a structured format.
+            echo "    \"$resource\": {"
 
-    append_voice "$resource_ids" "$language" "$voice_id" "$voice_name"
-done <<< "$(curl 'https://docs.volcengine.com/docs/zh/doubao-voice/tone-list-3.md')"
+            # Print the valid voices for each language in a structured format.
+            for language in ${valid_languages["$key"]}; do
+                echo "        \"$language\": ["
+                echo -e "${valid_voices["$key:$language"]}" | sed '/^$/d' | sort | uniq
+                echo "        ],"
+            done
 
-echo 'VALID_VOICES: Mapping[str, Mapping[str, list[Voice]]] = {'
-for key in "${!valid_languages[@]}"; do
-    for resource in $key; do
-        # Print the valid voices for each TTS model in a structured format.
-        echo "    \"$resource\": {"
-
-        # Print the valid voices for each language in a structured format.
-        for language in ${valid_languages["$key"]}; do
-            echo "        \"$language\": ["
-            echo -e "${valid_voices["$key:$language"]}" | sed '/^$/d' | sort | uniq
-            echo "        ],"
+            # Print the closing bracket for the current TTS model.
+            echo "    },"
         done
-
-        # Print the closing bracket for the current TTS model.
-        echo "    },"
     done
-done
-echo "}"
+    echo "}"
+}
+
+log_info "generate valid voices config start"
+parse_voice_list https://docs.volcengine.com/docs/zh/doubao-voice/tone-list-3.md
+print_voices_config
+log_info "generate valid voices config done"
