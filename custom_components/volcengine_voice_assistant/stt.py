@@ -248,3 +248,4 @@ class Provider(SpeechToTextEntity):
             except Exception as e:
                 self.__logger.exception("Speech to text failed: %s", e, extra={
                                         "connect_id": connect_id})
+                raise
